@@ -55,3 +55,34 @@ This repository is a part of [3DMatch Toolbox](https://github.com/andyzeng/3dmat
     year={2017} 
 }
 ```
+
+---
+
+## Local VGGT TSDF Reconstruction & Automatic UV Texture Baking (`tsdf_mesh.py`)
+
+`tsdf_mesh.py` fuses RGB-D predictions exported by `../vggt/export_pcd.py` into a vertex-colored TSDF triangle mesh and **automatically** unwraps + bakes a `4096x4096` multi-view UV texture atlas (sharing core video, camera, and GPU UV-baking utilities in `../pipeline_utils.py`).
+
+### Pipeline Details
+- Uses `o3d.t.geometry.VoxelBlockGrid` (`float32` depth with `depth_scale=1.0`, `float32` RGB in `[0, 1]`), avoiding an `open3d 0.20.0` `aarch64` bug where legacy `ScalableTSDFVolume` produces `0`-vertex meshes.
+- Reads `source_meta.json` automatically to extract transient full-resolution source frames (without persisting `images_orig/`) and honors `conf_threshold` when `--conf_threshold` is omitted.
+- Applies CUDA 2× edge-guided joint bilateral depth upsampling (`--tsdf_upscale 2`) before volumetric integration (`--voxel_length 0.0025`, `--depth_trunc 2.5`).
+- Automatically runs UV unwrapping (`compute_uvatlas`), CUDA UV rasterization, BVH ray occlusion checking (`o3d.t.geometry.RaycastingScene`), VGGT depth consistency checking, cosine/distance multi-view blending, gutter dilation, and exports both `mesh.ply` and `textured_mesh.{obj,mtl,png,glb}` (disable with `--no_bake_texture`).
+
+### Command (`lakeside_house`)
+
+```bash
+cd /home/cv/Public/ceam/tsdf
+python3 tsdf_mesh.py \
+  --input /home/cv/Downloads/videos/lakeside_house/vggt_out \
+  --output /home/cv/Downloads/videos/lakeside_house/tsdf_out
+```
+
+Optional overrides:
+- `--voxel_length 0.004 --tsdf_upscale 1`: faster/coarser mesh
+- `--no_bake_texture`: output `mesh.ply` only
+- `--no_orig_res`: use `518`-px preprocessed RGB instead of transient original-resolution video frames
+- `--video <path> --video_fps <fps>`: override source video/image folder recorded in `source_meta.json`
+
+### Observed Output (`/home/cv/Downloads/videos/lakeside_house/tsdf_out`, `3m5s`)
+- `mesh.ply` (`98M`): `1,347,062` vertices, `2,601,281` triangles (`voxel_length=0.0025`, `tsdf_upscale=2` -> `1036x644`, `depth_trunc=2.5`)
+- `textured_mesh.glb` (`98M`), `textured_mesh.obj` (`290M`), `textured_mesh.mtl`, `textured_mesh.png` (`21M`): `4096x4096` UV atlas (`14,266` charts, `9,178,761` covered texels, `88.0%` multi-view projected, `1,544,006` seam-split vertices, `2,600,554` faces)
