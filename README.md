@@ -86,3 +86,31 @@ Optional overrides:
 ### Observed Output (`/home/cv/Downloads/videos/lakeside_house/tsdf_out`, `3m5s`)
 - `mesh.ply` (`98M`): `1,347,062` vertices, `2,601,281` triangles (`voxel_length=0.0025`, `tsdf_upscale=2` -> `1036x644`, `depth_trunc=2.5`)
 - `textured_mesh.glb` (`98M`), `textured_mesh.obj` (`290M`), `textured_mesh.mtl`, `textured_mesh.png` (`21M`): `4096x4096` UV atlas (`14,266` charts, `9,178,761` covered texels, `88.0%` multi-view projected, `1,544,006` seam-split vertices, `2,600,554` faces)
+
+---
+
+## Global LiDAR + Stereo Hybrid TSDF & UV Texture Baking (`lidar_stereo_mesh.py`)
+
+`lidar_stereo_mesh.py` fuses an existing global LiDAR `.pcd` map (`GlobalMap.pcd`) with timestamped left/right camera images, URDF link transforms (`rover.urdf`), IMU/GPS, and raw LiDAR scans to extract a surface mesh and multi-view UV texture atlas.
+
+### Pipeline Details
+- **Trajectory Localization**: Reads `rover.urdf` (`livox_frame`, `imu_link`, `zedxone_camera_link`) and tracks 6-DoF `T_map_base` poses at each synced stereo timestamp via IMU gyro prediction + multi-scale Point-to-Plane ICP of `livox/lidar/*.pcd` scans against `GlobalMap.pcd` (cached to `trajectory_poses.npz`).
+- **Automatic Camera 6-DoF Extraction**: Reads `camera_info.yaml` (or `.npz` fallback) and solves `T_base_cam_left` and `T_base_cam_right` via Hand-Eye (`AX = XB`) Wahba SVD over SIFT Essential Matrix motions + stereo relative pose + stereo-to-LiDAR metric baseline recovery, writing diagnostic `calib_overlay_{left,right}.jpg`.
+- **URDF & Cart Body Masking**: Automatically uses per-frame `zed_left/cart_mask` and `zed_right/cart_mask` (inverted so the static cart body/wheels are excluded from TSDF coloring and UV texture baking), or falls back to projecting the 3D rover bounding volume from `rover.urdf` when `cart_mask/` is absent.
+- **Hybrid LiDAR + Stereo TSDF & UV Baking**: Renders range-adaptive LiDAR depth from `GlobalMap.pcd`, refines/fills near-field gaps with rectified `StereoSGBM` depth, integrates into `_SparseTSDFVolume`, saves `mesh.ply`, decimates a UV copy (`--max_tex_triangles`), and exports `textured_mesh.{obj,mtl,png,glb}`.
+
+### Command
+
+```bash
+cd /home/cv/Public/ceam/tsdf
+python3 lidar_stereo_mesh.py \
+  --input /home/cv/Downloads/NewData/extracted \
+  --output /home/cv/Downloads/NewData/extracted/tsdf_hybrid
+```
+
+Useful options:
+- `--max_frames 80 --tex_size 2048`: quick subset test
+- `--frame_step 2 --voxel_length 0.12`: adjust frame stride and voxel resolution
+- `--stereo_baseline <meters>`: override auto-estimated stereo baseline
+- `--no_stereo`: render depth strictly from `GlobalMap.pcd` without StereoSGBM merging
+- `--no_bake_texture`: save `mesh.ply` only

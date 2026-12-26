@@ -28,6 +28,24 @@ from pipeline_utils import (  # noqa: E402
 )
 
 
+_SPINNER_FRAMES = ("|", "/", "-", "\\")
+
+
+def _iter_progress(iterable, desc: str, total: int | None = None):
+    """Yield items while rendering a compact spinner and percentage on one line."""
+    if total is None:
+        total = len(iterable)
+    total = max(int(total), 1)
+    for idx, item in enumerate(iterable, start=1):
+        spin = _SPINNER_FRAMES[(idx - 1) % len(_SPINNER_FRAMES)]
+        pct = int(idx * 100 / total)
+        sys.stdout.write(f"\r{spin} {desc}: {pct:3d}% ({idx}/{total})   ")
+        sys.stdout.flush()
+        yield item
+    sys.stdout.write(f"\r{desc}: 100% ({total}/{total})   \n")
+    sys.stdout.flush()
+
+
 def _warp_guide_rgb(
     guide_rgb_u8: np.ndarray,
     K_src: np.ndarray,
@@ -163,7 +181,7 @@ def load_rgbd_dataset(
     confs_list = []
     has_conf = conf_dir.is_dir()
 
-    for stem in stems:
+    for stem in _iter_progress(stems, desc="Loading RGB-D frames"):
         img_path = images_dir / f"{stem}.png"
         depth_path = depth_dir / f"{stem}.npy"
         if not img_path.is_file():
@@ -229,6 +247,380 @@ def _remove_small_clusters(mesh, min_cluster_triangles: int):
     return mesh
 
 
+def _resolve_torch_device(device: str | None) -> torch.device:
+    """Normalize Open3D-style ('CPU:0', 'CUDA:0') or PyTorch device strings."""
+    if device is None:
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    norm = device.strip().lower()
+    if norm.startswith("cpu"):
+        return torch.device("cpu")
+    if norm.startswith("cuda"):
+        return torch.device(norm if ":" in norm else "cuda")
+    return torch.device(device)
+
+
+class _SparseTSDFVolume:
+    """Sparse hashed voxel-block TSDF volume implemented in PyTorch (CUDA or CPU)."""
+
+    _KEY_OFFSET = 1 << 20
+    _KEY_MASK = (1 << 21) - 1
+
+    def __init__(
+        self,
+        voxel_size: float,
+        block_resolution: int = 8,
+        initial_blocks: int = 16384,
+        device: torch.device | str = "cuda",
+    ) -> None:
+        self.voxel_size = float(voxel_size)
+        self.block_resolution = int(block_resolution)
+        self.block_size = self.voxel_size * self.block_resolution
+        self.voxels_per_block = self.block_resolution ** 3
+        self.device = torch.device(device)
+
+        self.capacity = int(initial_blocks)
+        self.num_blocks = 0
+        self.sorted_keys = torch.empty((0,), dtype=torch.int64, device=self.device)
+        self.key_to_slot = torch.empty((0,), dtype=torch.int64, device=self.device)
+        self.tsdf = torch.zeros((self.capacity, self.voxels_per_block), dtype=torch.float32, device=self.device)
+        self.weight = torch.zeros((self.capacity, self.voxels_per_block), dtype=torch.float32, device=self.device)
+        self.color = torch.zeros((self.capacity, self.voxels_per_block, 3), dtype=torch.float32, device=self.device)
+
+        r = torch.arange(self.block_resolution, dtype=torch.float32, device=self.device)
+        gz, gy, gx = torch.meshgrid(r, r, r, indexing="ij")
+        # Offset by +0.5 voxel so coordinates represent voxel centers.
+        self.local_voxel_offsets = (
+            torch.stack([gx, gy, gz], dim=-1).reshape(-1, 3) + 0.5
+        ) * self.voxel_size
+
+    @classmethod
+    def _pack_keys(cls, coords: torch.Tensor) -> torch.Tensor:
+        c = coords.to(torch.int64) + cls._KEY_OFFSET
+        return (c[:, 0] << 42) | (c[:, 1] << 21) | c[:, 2]
+
+    @classmethod
+    def _unpack_keys(cls, keys: torch.Tensor) -> torch.Tensor:
+        bx = ((keys >> 42) & cls._KEY_MASK) - cls._KEY_OFFSET
+        by = ((keys >> 21) & cls._KEY_MASK) - cls._KEY_OFFSET
+        bz = (keys & cls._KEY_MASK) - cls._KEY_OFFSET
+        return torch.stack([bx, by, bz], dim=-1)
+
+    def _ensure_capacity(self, needed: int) -> None:
+        if needed <= self.capacity:
+            return
+        new_cap = max(self.capacity * 2, needed)
+        new_tsdf = torch.zeros((new_cap, self.voxels_per_block), dtype=torch.float32, device=self.device)
+        new_weight = torch.zeros((new_cap, self.voxels_per_block), dtype=torch.float32, device=self.device)
+        new_color = torch.zeros((new_cap, self.voxels_per_block, 3), dtype=torch.float32, device=self.device)
+        if self.num_blocks > 0:
+            new_tsdf[: self.num_blocks] = self.tsdf[: self.num_blocks]
+            new_weight[: self.num_blocks] = self.weight[: self.num_blocks]
+            new_color[: self.num_blocks] = self.color[: self.num_blocks]
+        self.tsdf = new_tsdf
+        self.weight = new_weight
+        self.color = new_color
+        self.capacity = new_cap
+
+    def _allocate_blocks(self, unique_keys: torch.Tensor) -> torch.Tensor:
+        if self.num_blocks == 0:
+            n_new = unique_keys.numel()
+            self._ensure_capacity(n_new)
+            slots = torch.arange(n_new, dtype=torch.int64, device=self.device)
+            self.sorted_keys = unique_keys
+            self.key_to_slot = slots
+            self.num_blocks = n_new
+            return slots
+
+        pos = torch.searchsorted(self.sorted_keys, unique_keys)
+        in_bounds = pos < self.num_blocks
+        matched = torch.zeros_like(in_bounds)
+        if in_bounds.any():
+            matched[in_bounds] = self.sorted_keys[pos[in_bounds]] == unique_keys[in_bounds]
+
+        if not matched.all():
+            new_keys = unique_keys[~matched]
+            n_new = new_keys.numel()
+            self._ensure_capacity(self.num_blocks + n_new)
+            new_slots = torch.arange(
+                self.num_blocks, self.num_blocks + n_new, dtype=torch.int64, device=self.device
+            )
+            all_keys = torch.cat([self.sorted_keys, new_keys], dim=0)
+            all_slots = torch.cat([self.key_to_slot, new_slots], dim=0)
+            order = torch.argsort(all_keys)
+            self.sorted_keys = all_keys[order]
+            self.key_to_slot = all_slots[order]
+            self.num_blocks += n_new
+            pos = torch.searchsorted(self.sorted_keys, unique_keys)
+
+        return self.key_to_slot[pos]
+
+    @torch.no_grad()
+    def integrate(
+        self,
+        depth: torch.Tensor,
+        color: torch.Tensor,
+        K: np.ndarray,
+        extrinsic_4x4: np.ndarray,
+        depth_trunc: float,
+        sdf_trunc: float,
+    ) -> None:
+        h, w = depth.shape
+        valid_px = (depth > 0.0) & (depth <= depth_trunc)
+        if not valid_px.any():
+            return
+
+        K_f = np.asarray(K, dtype=np.float64)
+        fx, fy, cx, cy = float(K_f[0, 0]), float(K_f[1, 1]), float(K_f[0, 2]), float(K_f[1, 2])
+
+        ext = torch.from_numpy(np.asarray(extrinsic_4x4, dtype=np.float32)).to(self.device)
+        R_cw = ext[:3, :3]
+        t_cw = ext[:3, 3]
+        ext_inv = torch.linalg.inv(ext)
+        R_wc = ext_inv[:3, :3]
+        t_wc = ext_inv[:3, 3]
+
+        ys, xs = torch.nonzero(valid_px, as_tuple=True)
+        d_vals = depth[ys, xs]
+        x_c = (xs.float() - cx) * (d_vals / fx)
+        y_c = (ys.float() - cy) * (d_vals / fy)
+        pts_c = torch.stack([x_c, y_c, d_vals], dim=-1)
+        ray_dirs_c = pts_c / d_vals.unsqueeze(-1)
+
+        # Sample along the truncation band around each surface hit to discover touched blocks.
+        sample_offsets = torch.tensor(
+            [-sdf_trunc, -0.5 * sdf_trunc, 0.0, 0.5 * sdf_trunc, sdf_trunc],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        all_keys = []
+        for off in sample_offsets:
+            d_s = torch.clamp(d_vals + off, min=1e-4, max=depth_trunc)
+            p_w = (ray_dirs_c * d_s.unsqueeze(-1)) @ R_wc.T + t_wc
+            b_coords = torch.floor(p_w / self.block_size).to(torch.int64)
+            all_keys.append(self._pack_keys(b_coords))
+        frame_keys = torch.unique(torch.cat(all_keys, dim=0))
+        slots = self._allocate_blocks(frame_keys)
+
+        # Integrate in block chunks to keep peak VRAM bounded on dense frames.
+        block_origins = self._unpack_keys(frame_keys).float() * self.block_size
+        chunk_blocks = 16384
+        for start in range(0, frame_keys.numel(), chunk_blocks):
+            end = min(start + chunk_blocks, frame_keys.numel())
+            sl = slots[start:end]
+            pts_w = block_origins[start:end, None, :] + self.local_voxel_offsets[None, :, :]
+            pts_cam = pts_w @ R_cw.T + t_cw
+            z = pts_cam[..., 2]
+            in_front = z > 1e-4
+
+            inv_z = torch.where(in_front, 1.0 / z.clamp_min(1e-4), 0.0)
+            iu = torch.round(fx * pts_cam[..., 0] * inv_z + cx).long()
+            iv = torch.round(fy * pts_cam[..., 1] * inv_z + cy).long()
+            in_img = in_front & (iu >= 0) & (iu < w) & (iv >= 0) & (iv < h)
+
+            iu_c = iu.clamp(0, w - 1)
+            iv_c = iv.clamp(0, h - 1)
+            d_obs = depth[iv_c, iu_c]
+            c_obs = color[iv_c, iu_c]
+
+            sdf = d_obs - z
+            valid_vox = in_img & (d_obs > 0.0) & (d_obs <= depth_trunc) & (sdf >= -sdf_trunc)
+            if not valid_vox.any():
+                continue
+
+            tsdf_val = torch.clamp(sdf / sdf_trunc, -1.0, 1.0)
+            w_old = self.weight[sl]
+            w_new = torch.where(valid_vox, w_old + 1.0, w_old)
+            safe_w = w_new.clamp_min(1.0)
+
+            self.tsdf[sl] = torch.where(
+                valid_vox, (self.tsdf[sl] * w_old + tsdf_val) / safe_w, self.tsdf[sl]
+            )
+            self.color[sl] = torch.where(
+                valid_vox.unsqueeze(-1),
+                (self.color[sl] * w_old.unsqueeze(-1) + c_obs) / safe_w.unsqueeze(-1),
+                self.color[sl],
+            )
+            self.weight[sl] = w_new
+
+    def extract_triangle_mesh(self, weight_threshold: float):
+        """Extract a colored Open3D TriangleMesh via chunked Marching Cubes."""
+        import open3d as o3d
+        from skimage.measure import marching_cubes
+
+        if self.num_blocks == 0:
+            return o3d.geometry.TriangleMesh()
+
+        active_slots = self.key_to_slot
+        active_keys = self.sorted_keys
+
+        # Keep blocks that have at least one voxel meeting the weight threshold.
+        w_all = self.weight[active_slots]
+        t_all = self.tsdf[active_slots]
+        has_weight = (w_all >= weight_threshold).any(dim=1)
+        if not has_weight.any():
+            return o3d.geometry.TriangleMesh()
+
+        sel_keys = active_keys[has_weight]
+        sel_slots = active_slots[has_weight]
+        # Only blocks near the zero-crossing can generate surface triangles;
+        # we still keep all weighted blocks in `sel_keys` for neighbor lookups.
+        w_sel = w_all[has_weight]
+        t_sel = t_all[has_weight]
+        near_zero = ((w_sel >= weight_threshold) & (t_sel.abs() < 0.99)).any(dim=1)
+        if not near_zero.any():
+            return o3d.geometry.TriangleMesh()
+
+        bcoords = self._unpack_keys(sel_keys).cpu().numpy()
+        surf_bcoords = self._unpack_keys(sel_keys[near_zero]).cpu().numpy()
+        tsdf_np = (
+            self.tsdf[sel_slots]
+            .reshape(-1, self.block_resolution, self.block_resolution, self.block_resolution)
+            .permute(0, 3, 2, 1)  # (N, X, Y, Z)
+            .cpu()
+            .numpy()
+        )
+        weight_np = (
+            self.weight[sel_slots]
+            .reshape(-1, self.block_resolution, self.block_resolution, self.block_resolution)
+            .permute(0, 3, 2, 1)
+            .cpu()
+            .numpy()
+        )
+        color_np = (
+            self.color[sel_slots]
+            .reshape(-1, self.block_resolution, self.block_resolution, self.block_resolution, 3)
+            .permute(0, 3, 2, 1, 4)
+            .cpu()
+            .numpy()
+        )
+
+        sel_keys_np = sel_keys.cpu().numpy()
+        macro_blocks = 16  # 16x16x16 blocks = 128x128x128 voxels per chunk
+        macro_coords = np.floor_divide(surf_bcoords, macro_blocks)
+        unique_macros = np.unique(macro_coords, axis=0)
+        print(
+            f"Running chunked Marching Cubes over {len(unique_macros)} macro-chunks "
+            f"({len(sel_keys_np):,} active blocks, {len(surf_bcoords):,} surface blocks)..."
+        )
+
+        B = self.block_resolution
+        chunk_vox = macro_blocks * B
+        pad_vox = chunk_vox + 1  # +1 overlap to stitch chunk boundaries cleanly
+
+        g = np.arange(macro_blocks + 1, dtype=np.int64)
+        gx, gy, gz = np.meshgrid(g, g, g, indexing="ij")
+        rel_offsets = np.stack([gx, gy, gz], axis=-1).reshape(-1, 3)  # ((M+1)^3, 3)
+        full_mask = (
+            (rel_offsets[:, 0] < macro_blocks)
+            & (rel_offsets[:, 1] < macro_blocks)
+            & (rel_offsets[:, 2] < macro_blocks)
+        )
+
+        all_verts = []
+        all_faces = []
+        all_colors = []
+        vert_offset = 0
+
+        for mx, my, mz in _iter_progress(unique_macros, desc="Marching Cubes"):
+            bx0, by0, bz0 = int(mx) * macro_blocks, int(my) * macro_blocks, int(mz) * macro_blocks
+            cand = rel_offsets + np.array([bx0, by0, bz0], dtype=np.int64)
+            cand_c = cand + self._KEY_OFFSET
+            cand_keys = (cand_c[:, 0] << 42) | (cand_c[:, 1] << 21) | cand_c[:, 2]
+            pos = np.searchsorted(sel_keys_np, cand_keys)
+            in_b = pos < len(sel_keys_np)
+            hit = np.zeros_like(in_b)
+            hit[in_b] = sel_keys_np[pos[in_b]] == cand_keys[in_b]
+            if not hit.any():
+                continue
+
+            tsdf_c = np.ones((pad_vox, pad_vox, pad_vox), dtype=np.float32)
+            weight_c = np.zeros((pad_vox, pad_vox, pad_vox), dtype=np.float32)
+            color_c = np.zeros((pad_vox, pad_vox, pad_vox, 3), dtype=np.float32)
+
+            hit_interior = hit & full_mask
+            if hit_interior.any():
+                idxs = pos[hit_interior]
+                offs = rel_offsets[hit_interior] * B
+                # Scatter interior blocks in one loop over matched blocks only.
+                for idx, (x0, y0, z0) in zip(idxs, offs):
+                    tsdf_c[x0 : x0 + B, y0 : y0 + B, z0 : z0 + B] = tsdf_np[idx]
+                    weight_c[x0 : x0 + B, y0 : y0 + B, z0 : z0 + B] = weight_np[idx]
+                    color_c[x0 : x0 + B, y0 : y0 + B, z0 : z0 + B] = color_np[idx]
+
+            hit_border = hit & (~full_mask)
+            if hit_border.any():
+                for idx, (dx, dy, dz) in zip(pos[hit_border], rel_offsets[hit_border]):
+                    nx = B if dx < macro_blocks else 1
+                    ny = B if dy < macro_blocks else 1
+                    nz = B if dz < macro_blocks else 1
+                    x0, y0, z0 = int(dx) * B, int(dy) * B, int(dz) * B
+                    tsdf_c[x0 : x0 + nx, y0 : y0 + ny, z0 : z0 + nz] = tsdf_np[idx, :nx, :ny, :nz]
+                    weight_c[x0 : x0 + nx, y0 : y0 + ny, z0 : z0 + nz] = weight_np[idx, :nx, :ny, :nz]
+                    color_c[x0 : x0 + nx, y0 : y0 + ny, z0 : z0 + nz] = color_np[idx, :nx, :ny, :nz]
+
+            valid_mask = weight_c >= weight_threshold
+            if not valid_mask.any():
+                continue
+            vals = tsdf_c[valid_mask]
+            if vals.min() > 0.0 or vals.max() < 0.0:
+                continue
+
+            try:
+                verts, faces, _, _ = marching_cubes(
+                    tsdf_c,
+                    level=0.0,
+                    spacing=(self.voxel_size, self.voxel_size, self.voxel_size),
+                    gradient_direction="ascent",
+                    mask=valid_mask,
+                )
+            except (ValueError, RuntimeError):
+                continue
+
+            if len(verts) == 0 or len(faces) == 0:
+                continue
+
+            # Trilinearly interpolate vertex colors in local voxel coordinates.
+            vc = verts / self.voxel_size
+            i0 = np.floor(vc).astype(np.int32)
+            f = vc - i0
+            i0 = np.clip(i0, 0, pad_vox - 2)
+            i1 = i0 + 1
+            fx, fy, fz = f[:, 0:1], f[:, 1:2], f[:, 2:3]
+
+            c000 = color_c[i0[:, 0], i0[:, 1], i0[:, 2]]
+            c100 = color_c[i1[:, 0], i0[:, 1], i0[:, 2]]
+            c010 = color_c[i0[:, 0], i1[:, 1], i0[:, 2]]
+            c110 = color_c[i1[:, 0], i1[:, 1], i0[:, 2]]
+            c001 = color_c[i0[:, 0], i0[:, 1], i1[:, 2]]
+            c101 = color_c[i1[:, 0], i0[:, 1], i1[:, 2]]
+            c011 = color_c[i0[:, 0], i1[:, 1], i1[:, 2]]
+            c111 = color_c[i1[:, 0], i1[:, 1], i1[:, 2]]
+
+            c00 = c000 * (1.0 - fx) + c100 * fx
+            c10 = c010 * (1.0 - fx) + c110 * fx
+            c01 = c001 * (1.0 - fx) + c101 * fx
+            c11 = c011 * (1.0 - fx) + c111 * fx
+            c0 = c00 * (1.0 - fy) + c10 * fy
+            c1 = c01 * (1.0 - fy) + c11 * fy
+            v_colors = np.clip(c0 * (1.0 - fz) + c1 * fz, 0.0, 1.0)
+
+            origin = np.array([bx0, by0, bz0], dtype=np.float64) * self.block_size + 0.5 * self.voxel_size
+            all_verts.append(verts.astype(np.float64) + origin)
+            all_faces.append(faces.astype(np.int32) + vert_offset)
+            all_colors.append(v_colors.astype(np.float64))
+            vert_offset += len(verts)
+
+        mesh = o3d.geometry.TriangleMesh()
+        if not all_verts:
+            return mesh
+
+        mesh.vertices = o3d.utility.Vector3dVector(np.concatenate(all_verts, axis=0))
+        mesh.triangles = o3d.utility.Vector3iVector(np.concatenate(all_faces, axis=0))
+        mesh.vertex_colors = o3d.utility.Vector3dVector(np.concatenate(all_colors, axis=0))
+        mesh.merge_close_vertices(self.voxel_size * 1e-3)
+        return mesh
+
+
 def fuse_tsdf_mesh(
     images_rgb_u8: np.ndarray,
     depths: np.ndarray,
@@ -243,11 +635,11 @@ def fuse_tsdf_mesh(
     tsdf_upscale: int = 2,
     guide_image_paths: Sequence[Path] | None = None,
     guide_intrinsics: np.ndarray | None = None,
-    block_resolution: int = 16,
-    block_count: int = 200000,
-    device: str = "CPU:0",
+    block_resolution: int = 8,
+    block_count: int = 16384,
+    device: str | None = None,
 ):
-    """Fuse RGB-D frames into a colored Open3D TriangleMesh via sparse VoxelBlockGrid TSDF."""
+    """Fuse RGB-D frames into a colored Open3D TriangleMesh via sparse PyTorch TSDF."""
     import open3d as o3d
 
     depths = np.asarray(depths, dtype=np.float32)
@@ -269,7 +661,6 @@ def fuse_tsdf_mesh(
 
     if sdf_trunc is None or sdf_trunc <= 0:
         sdf_trunc = 5.0 * voxel_length
-    trunc_voxel_multiplier = float(sdf_trunc) / float(voxel_length)
 
     if weight_threshold is None or weight_threshold < 0:
         weight_threshold = 1.0 if num_frames >= 3 else 0.0
@@ -289,22 +680,17 @@ def fuse_tsdf_mesh(
             f"via joint bilateral upsampling ({guide_src})..."
         )
 
-    # Open3D's legacy ScalableTSDFVolume returns empty meshes on open3d 0.20.0 aarch64,
-    # whereas t.geometry.VoxelBlockGrid performs sparse hashed TSDF integration reliably
-    # with native float32 depth (depth_scale=1.0) and float32 RGB color channels.
-    o3d_device = o3d.core.Device(device)
-    vbg = o3d.t.geometry.VoxelBlockGrid(
-        attr_names=("tsdf", "weight", "color"),
-        attr_dtypes=(o3d.core.float32, o3d.core.float32, o3d.core.float32),
-        attr_channels=((1,), (1,), (3,)),
+    torch_device = _resolve_torch_device(device)
+    print(f"Integrating TSDF on PyTorch device: {torch_device}...")
+    volume = _SparseTSDFVolume(
         voxel_size=float(voxel_length),
         block_resolution=int(block_resolution),
-        block_count=int(block_count),
-        device=o3d_device,
+        initial_blocks=int(block_count),
+        device=torch_device,
     )
 
     valid_depth_samples = []
-    for idx in range(num_frames):
+    for idx in _iter_progress(range(num_frames), desc="Integrating TSDF"):
         depth_frame = np.where(np.isfinite(depths[idx]) & (depths[idx] > 0.0), depths[idx], 0.0).astype(
             np.float32
         )
@@ -330,35 +716,20 @@ def fuse_tsdf_mesh(
                 )
             else:
                 rgb_hi = cv2.resize(rgb_frame, (dst_w, dst_h), interpolation=cv2.INTER_CUBIC)
-            depth_frame = upsample_depth_jbu_frame(depth_frame, rgb_frame, rgb_hi)
+            depth_frame = upsample_depth_jbu_frame(
+                depth_frame, rgb_frame, rgb_hi, device=str(torch_device)
+            )
             rgb_frame = rgb_hi
 
-        color_frame = np.ascontiguousarray(rgb_frame.astype(np.float32) / 255.0)
-        depth_t = o3d.t.geometry.Image(np.ascontiguousarray(depth_frame)).to(o3d_device)
-        color_t = o3d.t.geometry.Image(color_frame).to(o3d_device)
-        K_t = o3d.core.Tensor(np.asarray(intrinsics_tsdf[idx], dtype=np.float64), device=o3d.core.Device("CPU:0"))
-        ext_t = o3d.core.Tensor(_to_extrinsic_4x4(extrinsics[idx]), device=o3d.core.Device("CPU:0"))
-
-        frustum_coords = vbg.compute_unique_block_coordinates(
-            depth_t,
-            K_t,
-            ext_t,
-            depth_scale=1.0,
-            depth_max=float(depth_trunc),
-            trunc_voxel_multiplier=trunc_voxel_multiplier,
-        )
-        if len(frustum_coords) == 0:
-            continue
-
-        vbg.integrate(
-            frustum_coords,
-            depth_t,
-            color_t,
-            K_t,
-            ext_t,
-            depth_scale=1.0,
-            depth_max=float(depth_trunc),
-            trunc_voxel_multiplier=trunc_voxel_multiplier,
+        depth_t = torch.from_numpy(np.ascontiguousarray(depth_frame, dtype=np.float32)).to(torch_device)
+        color_t = torch.from_numpy(np.ascontiguousarray(rgb_frame, dtype=np.float32)).to(torch_device) / 255.0
+        volume.integrate(
+            depth=depth_t,
+            color=color_t,
+            K=intrinsics_tsdf[idx],
+            extrinsic_4x4=_to_extrinsic_4x4(extrinsics[idx]),
+            depth_trunc=float(depth_trunc),
+            sdf_trunc=float(sdf_trunc),
         )
 
     if valid_depth_samples:
@@ -376,8 +747,8 @@ def fuse_tsdf_mesh(
                 "increase --depth_trunc if distant geometry is clipped."
             )
 
-    tensor_mesh = vbg.extract_triangle_mesh(weight_threshold=float(weight_threshold))
-    mesh = tensor_mesh.to_legacy()
+    print(f"Extracting triangle mesh from {volume.num_blocks:,} sparse voxel blocks...")
+    mesh = volume.extract_triangle_mesh(weight_threshold=float(weight_threshold))
     if len(mesh.vertices) == 0 or len(mesh.triangles) == 0:
         raise RuntimeError(
             "TSDF fusion produced an empty mesh. Check depth_trunc, voxel_length, or weight_threshold."
@@ -509,8 +880,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--device",
-        default="CPU:0",
-        help="Open3D tensor device for TSDF fusion (default: CPU:0).",
+        default=None,
+        help="PyTorch device for TSDF fusion (default: cuda if available else cpu; also accepts CPU:0/CUDA:0).",
     )
     parser.add_argument(
         "--no_bake_texture",
@@ -584,6 +955,7 @@ def main() -> None:
     mask_black_bg = args.mask_black_bg or bool(meta.get("mask_black_bg", False))
     mask_white_bg = args.mask_white_bg or bool(meta.get("mask_white_bg", False))
 
+    print("[25%] Loading RGB-D dataset...")
     data = load_rgbd_dataset(args.input, cameras_prefix=args.cameras_prefix)
     filenames = data["filenames"]
     depths = data["depths"]
@@ -630,7 +1002,7 @@ def main() -> None:
 
     with frames_ctx as (resolved_paths, intrinsics_resolved, used_orig):
         print(
-            f"Fusing {depths.shape[0]} RGB-D frames ({ray_hw[1]}x{ray_hw[0]}) "
+            f"[50%] Fusing {depths.shape[0]} RGB-D frames ({ray_hw[1]}x{ray_hw[0]}) "
             f"with voxel_length={args.voxel_length}, tsdf_upscale={args.tsdf_upscale}, "
             f"depth_trunc={args.depth_trunc}, conf_threshold={conf_threshold}..."
         )
@@ -652,8 +1024,9 @@ def main() -> None:
         )
 
         save_tsdf_mesh(mesh, mesh_path)
+        pct_mesh = 100 if args.no_bake_texture else 75
         print(
-            f"Saved colored TSDF mesh ({len(mesh.vertices)} vertices, {len(mesh.triangles)} triangles) "
+            f"[{pct_mesh}%] Saved colored TSDF mesh ({len(mesh.vertices)} vertices, {len(mesh.triangles)} triangles) "
             f"to {mesh_path}"
         )
 
@@ -695,7 +1068,7 @@ def main() -> None:
                 export_glb=not args.no_glb,
             )
             print(
-                f"Saved UV-textured mesh: {obj_p}, {mtl_p}, {tex_p}"
+                f"[100%] Saved UV-textured mesh: {obj_p}, {mtl_p}, {tex_p}"
                 + (f", {glb_p}" if glb_p else "")
             )
 
